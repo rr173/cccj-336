@@ -255,6 +255,81 @@ CREATE TABLE IF NOT EXISTS shuttle_confirmations (
 );
 CREATE INDEX IF NOT EXISTS idx_confirmations_vehicle
     ON shuttle_confirmations(vehicle_id, id);
+
+-- ============================================================ 票款复核单
+-- 客服按「乘客 + 当地日期」开案，把当日未撤销上车的账务明细固化为版本，
+-- 由该版明细中出现的运营方分别会签；收齐会签后客服对当前有效版出单。
+-- 复核单只记录各方认可的账务事实，不改 charges / settlements / 钱包任何账。
+CREATE TABLE IF NOT EXISTS review_cases (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    passenger_id    TEXT NOT NULL,
+    local_date      TEXT NOT NULL,                 -- YYYY-MM-DD（乘客当地日期）
+    status          TEXT NOT NULL,                 -- open（未结案）/ closed（已出单）
+    created_at      TEXT NOT NULL,
+    closed_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_review_cases_passenger
+    ON review_cases(passenger_id, local_date, status);
+
+CREATE TABLE IF NOT EXISTS review_versions (
+    -- 每版依据生成即固定：items 与 fingerprint 此后不再改写。
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id             INTEGER NOT NULL REFERENCES review_cases(id),
+    version_no          INTEGER NOT NULL,          -- 案内递增（从 1 起）
+    status              TEXT NOT NULL,             -- active / invalidated / issued
+    fingerprint         TEXT NOT NULL,             -- 生成时明细的规范化指纹
+    created_at          TEXT NOT NULL,
+    invalidated_at      TEXT,
+    invalidation_reason TEXT,
+    UNIQUE(case_id, version_no)
+);
+CREATE INDEX IF NOT EXISTS idx_review_versions_case
+    ON review_versions(case_id, version_no);
+
+CREATE TABLE IF NOT EXISTS review_version_items (
+    -- 依据快照：逐笔上车的刷卡号、运营方、线路、上车时刻与当前应扣；
+    -- 家庭钱包报回的票款另存实付与欠款（普通上车两列为 NULL）。
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_id          INTEGER NOT NULL REFERENCES review_versions(id),
+    boarding_id         INTEGER NOT NULL,
+    card_no             TEXT NOT NULL,
+    operator_id         TEXT NOT NULL,
+    line_id             TEXT NOT NULL,
+    boarded_at          TEXT NOT NULL,
+    due_amount          INTEGER NOT NULL,
+    is_wallet_reported  INTEGER NOT NULL DEFAULT 0,
+    paid_amount         INTEGER,
+    outstanding_amount  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_review_items_version
+    ON review_version_items(version_id, id);
+CREATE INDEX IF NOT EXISTS idx_review_items_operator
+    ON review_version_items(version_id, operator_id);
+
+CREATE TABLE IF NOT EXISTS review_signatures (
+    -- 同一运营方对同一版本重复会签只保留一次（唯一约束）。
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_id      INTEGER NOT NULL REFERENCES review_versions(id),
+    operator_id     TEXT NOT NULL,
+    signed_at       TEXT NOT NULL,
+    UNIQUE(version_id, operator_id)
+);
+CREATE INDEX IF NOT EXISTS idx_review_signatures_version
+    ON review_signatures(version_id, id);
+
+CREATE TABLE IF NOT EXISTS review_sheets (
+    -- 已出复核单：一案一单，永久保留。version_id 指向不可变快照。
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id         INTEGER NOT NULL REFERENCES review_cases(id),
+    version_id      INTEGER NOT NULL UNIQUE REFERENCES review_versions(id),
+    passenger_id    TEXT NOT NULL,
+    local_date      TEXT NOT NULL,
+    total_due       INTEGER NOT NULL,
+    issued_at       TEXT NOT NULL,
+    UNIQUE(case_id)
+);
+CREATE INDEX IF NOT EXISTS idx_review_sheets_passenger
+    ON review_sheets(passenger_id, local_date);
 """
 
 

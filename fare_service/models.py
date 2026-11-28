@@ -270,3 +270,22 @@ class ShuttleConfirmIn(BaseModel):
 
 class ShuttleCancelIn(BaseModel):
     reason: str = Field(min_length=1, description="取消理由")
+
+
+# ============================================================ 票款复核单
+
+class ReviewCaseIn(BaseModel):
+    passenger_id: str = Field(min_length=1)
+    local_date: str = Field(description="当地日期 YYYY-MM-DD")
+
+    @field_validator("passenger_id")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("不能为空字符串")
+        return v
+
+
+class ReviewIssueIn(BaseModel):
+    version_no: int = Field(ge=1, description="客服指定的当前有效版版本号")

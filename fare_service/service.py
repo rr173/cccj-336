@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from . import config, engine, wallet
+from . import config, engine, review, wallet
 from .db import transaction
 from .models import BoardingIn, RevokeIn, SettlementIn
 
@@ -191,6 +191,8 @@ def _submit_boarding_inner(conn, payload: BoardingIn) -> dict[str, Any]:
     # 普通补登/登记若改变了该乘客的报回票款，同步钱包应扣/退款并补缴欠款。
     # 与重算在同一事务内，一起生效或一起回滚。
     wallet.after_passenger_repriced(conn, payload.passenger_id)
+    # 已生效的明细变化使该乘客未结案的当前复核依据失效。
+    review.after_passenger_change(conn, payload.passenger_id)
     row = conn.execute(
         "SELECT * FROM boardings WHERE id = ?", (boarding_id,)
     ).fetchone()
@@ -248,6 +250,8 @@ def revoke_boarding(conn, payload: RevokeIn) -> dict[str, Any]:
         )
         # 撤销报回上车视为应扣归零：多付退回钱包，再按顺序补缴其他欠款。
         wallet.after_passenger_repriced(conn, row["passenger_id"])
+        # 已生效的撤销使该乘客未结案的当前复核依据失效。
+        review.after_passenger_change(conn, row["passenger_id"])
         refreshed = conn.execute(
             "SELECT * FROM boardings WHERE id = ?", (row["id"],)
         ).fetchone()

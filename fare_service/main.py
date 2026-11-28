@@ -13,9 +13,9 @@ import sqlite3
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
-from . import db, engine, service, shuttle, wallet
+from . import db, engine, review, service, shuttle, wallet
 from .models import (
     AdjustmentOut,
     AllowanceCancelIn,
@@ -27,6 +27,8 @@ from .models import (
     InvariantOut,
     OperatorSummary,
     RechargeIn,
+    ReviewCaseIn,
+    ReviewIssueIn,
     RevokeIn,
     SettlementIn,
     SettlementOut,
@@ -220,19 +222,127 @@ def cancel_shuttle_order(order_id: int, payload: ShuttleCancelIn, conn: ConnDep)
     return shuttle.cancel_order(conn, order_id, payload)
 
 
+# ---------------------------------------------------------------- 票款复核单
+
+def review_actor(
+    x_actor_role: Annotated[
+        str | None,
+        Header(alias="X-Actor-Role", description="测试调用身份：agent（客服，默认）/ operator（运营方）"),
+    ] = None,
+    x_operator_id: Annotated[
+        str | None,
+        Header(alias="X-Operator-Id", description="运营方身份编号（operator 身份必填）"),
+    ] = None,
+) -> tuple[str, str | None]:
+    """用测试请求头表示调用身份，无需接入登录系统。"""
+    role = (x_actor_role or "agent").strip().lower()
+    if role not in ("agent", "operator"):
+        raise HTTPException(status_code=400, detail="X-Actor-Role 只能为 agent 或 operator")
+    if role == "operator":
+        if x_operator_id is None or not x_operator_id.strip():
+            raise HTTPException(
+                status_code=401, detail="运营方身份需通过 X-Operator-Id 请求头提供"
+            )
+        return role, x_operator_id.strip()
+    return role, None
+
+
+ActorDep = Annotated[tuple[str, str | None], Depends(review_actor)]
+
+
+def require_agent(actor: ActorDep) -> tuple[str, str | None]:
+    if actor[0] != "agent":
+        raise HTTPException(status_code=403, detail="该操作仅限客服身份")
+    return actor
+
+
+AgentDep = Annotated[tuple[str, str | None], Depends(require_agent)]
+
+
+@app.post("/review/cases", tags=["票款复核"])
+def create_review_case(payload: ReviewCaseIn, conn: ConnDep, _: AgentDep):
+    """客服按乘客 + 当地日期开案，固化当日全部未撤销上车为第 1 版核对依据。"""
+    return review.create_case(conn, payload.passenger_id, payload.local_date)
+
+
+@app.get("/review/cases", tags=["票款复核"])
+def list_review_cases(
+    conn: ConnDep,
+    _: AgentDep,
+    passenger_id: Annotated[str | None, Query()] = None,
+    local_date: Annotated[str | None, Query()] = None,
+):
+    """客服查看复核案件（可按乘客、当地日期过滤）。"""
+    return review.list_cases(conn, passenger_id, local_date)
+
+
+@app.get("/review/cases/{case_id}", tags=["票款复核"])
+def get_review_case(case_id: int, conn: ConnDep, actor: ActorDep):
+    """客服看全部版本的依据与签署进度；运营方只看自己参与的版本。"""
+    return review.get_case(conn, case_id, actor[0], actor[1])
+
+
+@app.get("/review/cases/{case_id}/versions/{version_no}", tags=["票款复核"])
+def get_review_version(case_id: int, version_no: int, conn: ConnDep, actor: ActorDep):
+    """查看某一版固定依据及其签署进度（运营方仅限自己参与的版本）。"""
+    return review.get_version(conn, case_id, version_no, actor[0], actor[1])
+
+
+@app.post("/review/cases/{case_id}/refresh", tags=["票款复核"])
+def refresh_review_case(case_id: int, conn: ConnDep, _: AgentDep):
+    """按当前账务刷新失效依据：生成新版本，参与方重新确定、须重新会签。"""
+    return review.refresh_case(conn, case_id)
+
+
+@app.post("/review/cases/{case_id}/sign", tags=["票款复核"])
+def sign_review_case(case_id: int, conn: ConnDep, actor: ActorDep):
+    """运营方以本人身份会签当前有效版；重复会签只计一次。"""
+    if actor[0] != "operator":
+        raise HTTPException(status_code=403, detail="会签仅限运营方身份（X-Actor-Role: operator）")
+    return review.sign_case(conn, case_id, actor[1])
+
+
+@app.post("/review/cases/{case_id}/issue", tags=["票款复核"])
+def issue_review_sheet(case_id: int, payload: ReviewIssueIn, conn: ConnDep, _: AgentDep):
+    """客服对指定的当前有效版出单，须已收齐该版全部运营方会签。"""
+    return review.issue_sheet(conn, case_id, payload.version_no)
+
+
+@app.get("/review/sheets", tags=["票款复核"])
+def list_review_sheets(
+    conn: ConnDep,
+    _: AgentDep,
+    passenger_id: Annotated[str | None, Query()] = None,
+    local_date: Annotated[str | None, Query()] = None,
+):
+    """客服查询已出复核单（可按乘客、当地日期过滤）。"""
+    return review.list_sheets(conn, passenger_id, local_date)
+
+
+@app.get("/review/sheets/{sheet_id}", tags=["票款复核"])
+def get_review_sheet(sheet_id: int, conn: ConnDep, actor: ActorDep):
+    """查看已出复核单（含明细与签署记录）；运营方仅限自己参与的版本。"""
+    return review.get_sheet(conn, sheet_id, actor[0], actor[1])
+
+
 @app.get("/debug/invariant", response_model=InvariantOut, tags=["运维"])
 def invariant(conn: ConnDep):
-    """守恒自检：乘客扣款合计必须等于按运营方应收合计，并校验钱包资金守恒。"""
+    """守恒自检：乘客扣款合计必须等于按运营方应收合计，并校验钱包与复核单。"""
     ok, info = engine.global_conservation(conn)
     wallet_ok, wallet_details = wallet.wallet_conservation(conn)
+    review_ok, review_problems = review.review_conservation(conn)
     problems = [p for d in wallet_details for p in d["problems"]]
-    overall_ok = ok and wallet_ok
+    overall_ok = ok and wallet_ok and review_ok
     if overall_ok:
         detail = "守恒成立"
     else:
         detail = "扣款与运营方应收不一致" if not ok else ""
         if problems:
-            detail = (detail + "；" if detail else "") + "钱包守恒异常：" + "；".join(problems)
+            extra = "钱包守恒异常：" + "；".join(problems)
+            detail = (detail + "；" if detail else "") + extra
+        if review_problems:
+            extra = "复核单自检异常：" + "；".join(review_problems)
+            detail = (detail + "；" if detail else "") + extra
     return {
         "ok": overall_ok,
         "charge_total": info["charge_total"],

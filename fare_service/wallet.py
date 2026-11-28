@@ -32,7 +32,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from . import engine
+from . import engine, review
 from .db import transaction
 from .models import (
     AllowanceCancelIn,
@@ -226,6 +226,8 @@ def expire_allowances(conn, wallet_id: str | None = None) -> int:
         # 到期释放也按报回成功先后顺序补缴欠款。
         for wallet in {r["wallet_id"] for r in rows}:
             _sweep_arrears(conn, wallet)
+            # 补缴可能改变报回票款实付，联动其成员未结案的复核依据。
+            review.after_wallet_change(conn, wallet)
     return len(rows)
 
 
@@ -301,6 +303,8 @@ def recharge(conn, payload: RechargeIn) -> dict[str, Any]:
         )
         # 充值进可用余额后，按报回成功先后顺序补缴未付票款。
         _sweep_arrears(conn, payload.wallet_id)
+        # 补缴可能改变报回票款的实付/欠款，联动其成员未结案的复核依据。
+        review.after_wallet_change(conn, payload.wallet_id)
         return _wallet_view(conn, payload.wallet_id)
 
 
@@ -444,6 +448,7 @@ def cancel_allowance(conn, payload: AllowanceCancelIn) -> dict[str, Any]:
         )
         # 取消释放同样按报回成功先后顺序补缴欠款。
         _sweep_arrears(conn, row["wallet_id"])
+        review.after_wallet_change(conn, row["wallet_id"])
         refreshed = conn.execute(
             "SELECT * FROM wallet_allowances WHERE id = ?", (row["id"],)
         ).fetchone()
@@ -647,6 +652,9 @@ def report_allowance_boarding(conn, allowance_id: int, payload: AllowanceReportI
 
         # 6) 退款/释放全部入账后，把可用余额按报回成功先后顺序补缴欠款。
         _sweep_arrears(conn, wallet_id)
+        # 报回落上车与钱包实付/欠款变化，均可能改变该乘客未结案的复核依据。
+        review.after_passenger_change(conn, passenger_id)
+        review.after_wallet_change(conn, wallet_id)
 
         refreshed = conn.execute(
             "SELECT * FROM wallet_allowances WHERE id = ?", (allowance_id,)

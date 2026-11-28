@@ -1,9 +1,10 @@
 # 公交票款服务（FastAPI + SQLite）
 
 两家公交公司共用乘客交通账户。服务负责：换乘计价、日上限顺序扣减、迟到补登/
-误记撤销后的净差重算、运营方不可变日结与补差，以及**家庭预存交通钱包**的额度
-预留、离线乘车报回抵扣与欠款追缴。**不做真实支付**，只记录每次应扣、净差理由、
-按运营方归集的应收与钱包内部记账。
+误记撤销后的净差重算、运营方不可变日结与补差、**家庭预存交通钱包**的额度
+预留、离线乘车报回抵扣与欠款追缴，以及乘客申诉时的**票款复核单**（联合运营方
+核对同一份明细并留档，只记事实、不改账）。**不做真实支付**，只记录每次应扣、
+净差理由、按运营方归集的应收与钱包内部记账。
 
 ## 计价规则（按乘客、按当地日期独立，以日为界）
 
@@ -189,6 +190,110 @@ curl -s localhost:8000/shuttle/batches/1
 curl -s localhost:8000/passengers/P1/charges
 ```
 
+## 票款复核单
+
+乘客对某日公交扣费有异议时，客服联合当日相关运营方核对**同一份**明细，并出具
+一张可供事后查阅的复核单。复核单只记录各方认可的账务事实，**不触发退款、
+不改任何账目**（charges、settlements、钱包均不受影响）。
+
+### 开案与核对依据
+
+- 客服按「乘客 + 当地日期」开案。同一乘客同一日期同时只能有一个未结案。
+- 核对依据包含该乘客当日**全部未撤销上车**，逐笔显示刷卡号、运营方、线路、
+  上车时刻与**当前应扣**（与乘客账单同口径，含换乘差额与日上限截断）。
+- 若该笔由家庭钱包报回，还显示该票款的**实付**与**欠款**；普通上车没有这两项。
+- 只列该乘客本人的上车，**不披露同钱包其他成员的记录**。
+- 每版依据生成后内容固定（快照 + 指纹）。只有该版明细中出现的运营方才需要会签。
+
+### 会签与可见性
+
+- 运营方以**本人身份**会签当前有效版；同一运营方对同一版本重复会签**只计一次**。
+- 客服可查看案件的全部版本依据与各版签署进度。
+- 运营方只能读**自己参与的版本**及其签署进度；未参与的案件/版本对其不可见（404）。
+- 调用身份用测试请求头表示，无需登录系统：
+  - 客服：`X-Actor-Role: agent`（缺省即客服）
+  - 运营方：`X-Actor-Role: operator` + `X-Operator-Id: <编号>`
+
+### 失效与刷新
+
+- 开案后，任何**已生效**操作只要改变该案明细，就使未结案的当前依据失效：
+  刷卡补登、撤销、以及只改变实付的余额补缴（如充值补缴）都会触发。
+- 同一次操作内部的中间状态、同内容重传、幂等撤销、明细无变化的操作**不**使其失效。
+- 一旦失效，旧版会签**永不复活**；即使之后明细恢复原样，也必须重新刷新并重签。
+- 客服可按当前账务**刷新**：生成新版本，参与方随新明细重新确定，所有参与方
+  （包括仍在参与的运营方）都须**重签**。新版本没有有效上车时，可由客服直接出单。
+
+### 出单与并发
+
+- 客服只能对**指定的当前有效版**出单，且须已收齐该版全部运营方会签。
+- 并发改账、刷新、会签、出单由全局写锁串行，以**操作生效先后**为准：
+  不能用已失效依据结案，也**不会重复出单**（一案一单）。
+- 已出复核单连同明细与签署记录**永久保留**；后续补登/支付变动**不改历史复核单**，
+  也**不阻断原有业务**（日结、钱包、接驳车照常）。
+
+### 复核单 API
+
+| 方法 | 路径 | 身份 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/review/cases` | 客服 | 按乘客 + 当地日期开案，生成第 1 版依据 |
+| GET | `/review/cases?passenger_id=&local_date=` | 客服 | 查询复核案件 |
+| GET | `/review/cases/{id}` | 客服 / 运营方 | 版本依据与签署进度（运营方仅见自己参与的版本） |
+| GET | `/review/cases/{id}/versions/{no}` | 客服 / 运营方 | 某一版固定依据及签署进度 |
+| POST | `/review/cases/{id}/refresh` | 客服 | 按当前账务刷新失效依据，生成新版本 |
+| POST | `/review/cases/{id}/sign` | 运营方 | 会签当前有效版（重复会签只计一次） |
+| POST | `/review/cases/{id}/issue` | 客服 | 对指定当前有效版出单（须收齐会签） |
+| GET | `/review/sheets?passenger_id=&local_date=` | 客服 | 查询已出复核单 |
+| GET | `/review/sheets/{id}` | 客服 / 运营方 | 查看复核单详情（含明细与签署记录） |
+
+启动示例（开案 → 两方会签 → 补登触发失效 → 刷新重签 → 出单）：
+
+```bash
+pip install -r requirements.txt
+uvicorn fare_service.main:app --port 8000
+
+# 0) 铺底：P1 当天两笔上车（100 + 换乘差额 40），分属 A、B
+curl -sX POST localhost:8000/boardings -H 'Content-Type: application/json' -d '{
+  "card_no": "C1", "passenger_id": "P1", "operator_id": "A", "line_id": "L1",
+  "boarded_at": "2026-11-28T08:00:00", "full_fare": 100}'
+curl -sX POST localhost:8000/boardings -H 'Content-Type: application/json' -d '{
+  "card_no": "C2", "passenger_id": "P1", "operator_id": "B", "line_id": "L2",
+  "boarded_at": "2026-11-28T08:20:00", "full_fare": 140}'
+
+# 1) 客服开案（第 1 版依据：C1 应扣 100、C2 换乘差额 40，参与方 A、B）
+curl -sX POST localhost:8000/review/cases -H 'Content-Type: application/json' \
+  -H 'X-Actor-Role: agent' -d '{"passenger_id": "P1", "local_date": "2026-11-28"}'
+
+# 2) A、B 分别以本人身份会签第 1 版（重复会签只计一次）
+curl -sX POST localhost:8000/review/cases/1/sign \
+  -H 'X-Actor-Role: operator' -H 'X-Operator-Id: A'
+curl -sX POST localhost:8000/review/cases/1/sign \
+  -H 'X-Actor-Role: operator' -H 'X-Operator-Id: B'
+
+# 3) 开案后补登一笔改变明细：第 1 版立即失效，旧会签不再可用
+curl -sX POST localhost:8000/boardings -H 'Content-Type: application/json' -d '{
+  "card_no": "C3", "passenger_id": "P1", "operator_id": "A", "line_id": "L3",
+  "boarded_at": "2026-11-28T08:10:00", "full_fare": 150, "source": "late_report"}'
+
+# 4) 客服刷新：按当前账务生成第 2 版，参与方重新确定，A、B 都须重签
+curl -sX POST localhost:8000/review/cases/1/refresh -H 'X-Actor-Role: agent'
+curl -sX POST localhost:8000/review/cases/1/sign \
+  -H 'X-Actor-Role: operator' -H 'X-Operator-Id: A'
+curl -sX POST localhost:8000/review/cases/1/sign \
+  -H 'X-Actor-Role: operator' -H 'X-Operator-Id: B'
+
+# 5) 客服只能对当前有效版出单，且须收齐会签（重复出单 409）
+curl -sX POST localhost:8000/review/cases/1/issue -H 'Content-Type: application/json' \
+  -H 'X-Actor-Role: agent' -d '{"version_no": 2}'
+
+# 6) 查案件版本与进度；运营方只会看到自己参与的版本
+curl -s localhost:8000/review/cases/1 -H 'X-Actor-Role: agent'
+curl -s localhost:8000/review/cases/1 -H 'X-Actor-Role: operator' -H 'X-Operator-Id: A'
+
+# 7) 查已出复核单（含明细与签署记录，永久保留）
+curl -s 'localhost:8000/review/sheets?passenger_id=P1' -H 'X-Actor-Role: agent'
+curl -s localhost:8000/review/sheets/1 -H 'X-Actor-Role: agent'
+```
+
 ## 并发一致性
 
 进程内一把全局 `RLock`（`db.write_lock`）配合 SQLite WAL，把每个写请求的
@@ -224,9 +329,10 @@ curl -s localhost:8000/passengers/P1/charges
 | GET | `/wallets/{id}/allowances` | 额度列表（可按 status 过滤） |
 | GET | `/wallets/{id}/reports` | 每笔报回的应扣、已付、欠款（按报回先后） |
 | GET | `/wallets/{id}/ledger` | 钱包资金流水 |
-| GET | `/debug/invariant` | 扣款/应收 + 钱包资金守恒自检 |
+| GET | `/debug/invariant` | 扣款/应收 + 钱包资金守恒 + 复核单自检 |
 
-> 接驳车调度相关接口见上方「接驳车拼车调度」章节，原有票款/钱包接口保持不变。
+> 接驳车调度相关接口见上方「接驳车拼车调度」章节，票款复核单接口见
+> 「票款复核单」章节，原有票款/钱包接口保持不变。
 
 ## 运行与测试
 
@@ -255,6 +361,7 @@ fare_service/
   wallet.py         # 钱包开户/充值、额度发放/取消/到期、报回抵扣、退款与 FIFO 补缴
   shuttle_planner.py# 走廊计算与拼车规划（硬约束 DFS + 最多订单/字典序优化）
   shuttle.py        # 接驳车批次/发单/重排/司机确认/取消/详情，接客复用票款登记
+  review.py         # 票款复核单：开案快照、会签、失效/刷新、出单（只记事实不改账）
   main.py           # FastAPI 路由
-tests/              # 引擎、服务/并发、家庭钱包与接驳车规划/调度测试
+tests/              # 引擎、服务/并发、家庭钱包、接驳车与复核单测试
 ```
