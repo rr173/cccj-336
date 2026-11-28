@@ -176,3 +176,97 @@ class AllowanceReportIn(BaseModel):
         if not v:
             raise ValueError("不能为空字符串")
         return v
+
+
+# ============================================================ 接驳车拼车调度
+
+class ShuttleVehicleIn(BaseModel):
+    vehicle_code: str = Field(min_length=1, description="批次内车辆标识")
+    capacity: int = Field(gt=0, description="载客上限（正整数）")
+    start_station_index: int = Field(ge=0, description="起始站下标（从 0 起）")
+    available_from: datetime = Field(description="可出发时刻 ISO8601")
+
+    @field_validator("vehicle_code")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("不能为空字符串")
+        return v
+
+
+class ShuttleBatchIn(BaseModel):
+    operator_id: str = Field(min_length=1)
+    line_id: str = Field(min_length=1)
+    stations: list[str] = Field(min_length=2, max_length=8, description="按走廊顺序排列的站点编号")
+    travel_minutes: list[int] = Field(
+        min_length=1, max_length=7, description="相邻站之间的行驶分钟数（正整数）",
+    )
+    vehicles: list[ShuttleVehicleIn] = Field(min_length=1, max_length=3)
+
+    @field_validator("operator_id", "line_id")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("不能为空字符串")
+        return v
+
+    @field_validator("stations")
+    @classmethod
+    def _check_stations(cls, v: list[str]) -> list[str]:
+        cleaned = [s.strip() for s in v]
+        if any(not s for s in cleaned):
+            raise ValueError("站点编号不能为空字符串")
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("站点编号不能重复")
+        return cleaned
+
+    @field_validator("travel_minutes")
+    @classmethod
+    def _check_minutes(cls, v: list[int]) -> list[int]:
+        if any(m <= 0 for m in v):
+            raise ValueError("相邻站行驶分钟数必须为正整数")
+        return v
+
+
+class ShuttleOrderIn(BaseModel):
+    passenger_id: str = Field(min_length=1)
+    card_no: str = Field(min_length=1, description="唯一刷卡号；接客确认时写入原票款系统")
+    origin_index: int = Field(ge=0)
+    destination_index: int = Field(ge=0)
+    pickup_start: datetime = Field(description="允许接客闭区间起点（含）")
+    pickup_end: datetime = Field(description="允许接客闭区间终点（含）")
+    latest_dropoff: datetime = Field(description="最晚送达时刻，不得早于接客窗口终点")
+    full_fare: int = Field(ge=0, description="该次全价")
+
+    @field_validator("passenger_id", "card_no")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("不能为空字符串")
+        return v
+
+
+class ShuttleReplanIn(BaseModel):
+    note: str | None = Field(default=None, description="运营员备注（可选），仅作记录")
+
+
+class ShuttleConfirmIn(BaseModel):
+    plan_version: int = Field(description="司机所见的方案版本；过期版本拒绝确认")
+    idempotency_key: str = Field(
+        min_length=1, description="确认请求号：相同重试返回同一次事实，即使方案已更新",
+    )
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("不能为空字符串")
+        return v
+
+
+class ShuttleCancelIn(BaseModel):
+    reason: str = Field(min_length=1, description="取消理由")

@@ -94,6 +94,101 @@
 票款应扣 == charges.net_charge（撤销为 0）
 ```
 
+## 接驳车拼车调度
+
+在原票款服务之上新增接驳车能力：运营员接单、安排车辆，司机确认真实接送。
+**规划中的接送不提前计入乘车记录**，只有司机接客确认才通过既有票款接口
+登记上车；重排、取消、退单都不能回滚已经登记的刷卡与已确认事实。
+
+### 批次、走廊与订单
+
+- 每个调度批次属于一个运营方和一条线路，含一条**双向走廊**：站点按顺序
+  排列（至多 8 个），相邻站之间给定正整数行驶分钟数；车辆可折返。
+- 每辆车给定载客上限、起始站和可出发时刻；一个批次至多 3 辆车。
+- 每笔订单是一位乘客的一段行程：不同起终站、允许接客的**闭区间**、最晚
+  送达时刻、该次全价与唯一刷卡号。发单先后顺序固定；同批次同一乘客只
+  允许一笔未结束订单，未结束订单至多 10 笔。
+- 订单五态清晰区分：`pending`（待安排）、`scheduled`（已安排未上车）、
+  `onboard`（已上车未送达）、`delivered`（已送达）、`cancelled`（已取消）。
+
+### （重新）规划的硬约束与优化目标
+
+运营员可随时请求重新规划所有尚未执行的接送，方案在每辆车**已确认到达的
+站点和时刻之后**延续：行驶时间按走廊计算、可在站点等候、停站上下客不额外
+耗时。硬约束：
+
+- 接客实际时刻落在订单窗口内（闭区间），送达不得晚于最晚时刻；
+- 任何行驶区段载客数不超过车辆容量，同单由一辆车先接后送；
+- 已上车未送达乘客**钉在原车**并送到原终点，其余已安排未上车订单允许换车
+  或暂不安排。
+
+满足硬约束后：先安排尽可能多的未上车订单；数量相同时按发单顺序取**字典序
+最小**的订单序号列表。若连已上车乘客都无法按时送达，返回 409 明确报告
+无可行方案并**保留原状态**（不写新版本、不改任何订单/车辆）。
+
+### 司机确认与票款联动
+
+- 司机凭**所见方案版本**确认本车下一项到站动作；过期方案或跳过下一项一律
+  拒绝。服务以**方案时刻**记该次到站，车辆在确认后才推进站点和时刻；不同
+  车辆可独立推进，后续重排以各自最新已确认事实为起点。
+- **接客确认**才把订单对应的上车写入原票款系统：乘客、运营方、线路、刷卡号
+  与全价取自订单，乘车时刻取本次方案时刻，走既有换乘计价与钱包联动；
+  **送达不重复登记上车**。若原系统拒绝刷卡（如刷卡号冲突），接客动作与
+  车辆载客状态在同一事务内一起回滚，均不生效。
+- 相同确认（`idempotency_key`）重试返回同一次事实，即使此后方案已更新。
+
+### 取消与并发
+
+- 乘客只能取消**尚未上车**的订单，取消后不能再被司机接走；已上车订单不能
+  取消，已完成订单和上车事实永久保留。
+- 取消与接客确认并发时，全局写锁串行化，只有一方生效；并发的重排与司机
+  确认不会基于旧座位或旧方案接受动作。重启后订单、当前计划与真实执行进度
+  均从 SQLite 恢复。
+
+### 接驳车 API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/shuttle/batches` | 创建批次（运营方、线路、走廊站点与行驶分钟、车辆） |
+| POST | `/shuttle/batches/{id}/orders` | 乘客发单（同乘客未结束唯一、未结束 ≤10） |
+| POST | `/shuttle/batches/{id}/replan` | 重新规划尚未执行的接送；不可行 409 并保留原状态 |
+| GET | `/shuttle/batches/{id}` | 批次详情：五态分组、车辆真实位置/在车乘客/后续动作、确认事实 |
+| POST | `/shuttle/vehicles/{id}/confirm` | 司机确认下一项到站动作（带方案版本与幂等键） |
+| POST | `/shuttle/orders/{id}/cancel` | 乘客取消未上车订单 |
+
+启动示例（建批次 → 发单 → 规划 → 司机接客/送达）：
+
+```bash
+pip install -r requirements.txt
+uvicorn fare_service.main:app --port 8000
+
+# 1) 建批次：4 站走廊（相邻 10 分钟），1 辆 2 座车 08:00 从 S0 可出发
+curl -sX POST localhost:8000/shuttle/batches -H 'Content-Type: application/json' -d '{
+  "operator_id": "A", "line_id": "SHUTTLE-1",
+  "stations": ["S0", "S1", "S2", "S3"], "travel_minutes": [10, 10, 10],
+  "vehicles": [{"vehicle_code": "V1", "capacity": 2,
+                "start_station_index": 0,
+                "available_from": "2026-11-28T08:00:00"}]}'
+
+# 2) 发单：S0 -> S3，接客窗口 09:00-09:30，最晚 10:30 送达
+curl -sX POST localhost:8000/shuttle/batches/1/orders -H 'Content-Type: application/json' -d '{
+  "passenger_id": "P1", "card_no": "CARD-1",
+  "origin_index": 0, "destination_index": 3,
+  "pickup_start": "2026-11-28T09:00:00", "pickup_end": "2026-11-28T09:30:00",
+  "latest_dropoff": "2026-11-28T10:30:00", "full_fare": 100}'
+
+# 3) 运营员规划（返回各车后续停站动作、已安排与未安排原因）
+curl -sX POST localhost:8000/shuttle/batches/1/replan -H 'Content-Type: application/json' -d '{}'
+
+# 4) 司机凭方案版本依次确认接客、送达（此刻才登记票款上车）
+curl -sX POST localhost:8000/shuttle/vehicles/1/confirm -H 'Content-Type: application/json' -d '{"plan_version": 1, "idempotency_key": "pick-1"}'
+curl -sX POST localhost:8000/shuttle/vehicles/1/confirm -H 'Content-Type: application/json' -d '{"plan_version": 1, "idempotency_key": "drop-1"}'
+
+# 5) 查批次详情（五态分组、确认事实）与乘客票款（接客时刻 09:00 入账）
+curl -s localhost:8000/shuttle/batches/1
+curl -s localhost:8000/passengers/P1/charges
+```
+
 ## 并发一致性
 
 进程内一把全局 `RLock`（`db.write_lock`）配合 SQLite WAL，把每个写请求的
@@ -131,6 +226,8 @@
 | GET | `/wallets/{id}/ledger` | 钱包资金流水 |
 | GET | `/debug/invariant` | 扣款/应收 + 钱包资金守恒自检 |
 
+> 接驳车调度相关接口见上方「接驳车拼车调度」章节，原有票款/钱包接口保持不变。
+
 ## 运行与测试
 
 ```bash
@@ -150,12 +247,14 @@ pytest tests -q
 
 ```
 fare_service/
-  config.py    # 日上限、窗口、数据库路径
-  db.py        # 表结构、连接、全局写锁与事务
-  engine.py    # 换乘组/差额/日上限计价引擎与守恒检查
-  models.py    # Pydantic 模型
-  service.py   # 登记、重传、补登、撤销、净差、日结
-  wallet.py    # 钱包开户/充值、额度发放/取消/到期、报回抵扣、退款与 FIFO 补缴
-  main.py      # FastAPI 路由
-tests/         # 引擎、服务/并发与家庭钱包测试
+  config.py         # 日上限、窗口、数据库路径
+  db.py             # 表结构、连接、全局写锁与可嵌套事务
+  engine.py         # 换乘组/差额/日上限计价引擎与守恒检查
+  models.py         # Pydantic 模型（含接驳车批次/订单/确认/取消）
+  service.py        # 登记、重传、补登、撤销、净差、日结
+  wallet.py         # 钱包开户/充值、额度发放/取消/到期、报回抵扣、退款与 FIFO 补缴
+  shuttle_planner.py# 走廊计算与拼车规划（硬约束 DFS + 最多订单/字典序优化）
+  shuttle.py        # 接驳车批次/发单/重排/司机确认/取消/详情，接客复用票款登记
+  main.py           # FastAPI 路由
+tests/              # 引擎、服务/并发、家庭钱包与接驳车规划/调度测试
 ```

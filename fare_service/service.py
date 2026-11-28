@@ -98,101 +98,111 @@ def submit_boarding(conn, payload: BoardingIn) -> dict[str, Any]:
     迟到的上车（boarded_at 早于当前或晚于已有记录）走同一条路径，
     重算后通过 adjustments 留下净差与理由，即「补登迟报」。
     """
-    boarded_iso = payload.boarded_at.isoformat()
     with transaction(conn):
-        existing = conn.execute(
-            "SELECT * FROM boardings WHERE card_no = ?", (payload.card_no,)
-        ).fetchone()
+        return _submit_boarding_inner(conn, payload)
 
-        if existing is not None:
-            same = (
-                existing["passenger_id"] == payload.passenger_id
-                and existing["operator_id"] == payload.operator_id
-                and existing["line_id"] == payload.line_id
-                and existing["boarded_at"] == boarded_iso
-                and existing["full_fare"] == payload.full_fare
-            )
-            if not same:
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "刷卡号已存在且内容不同：重复刷卡号只能作同内容重传，"
-                        "请先撤销误记或更换刷卡号"
-                    ),
-                )
-            # 同内容重传：幂等返回，不产生新的净差。
-            total = engine.total_passenger_charge(conn, payload.passenger_id)
-            return {
-                "boarding_id": existing["id"],
-                "created": False,
-                "change_type": "retransmit",
-                "passenger_charge_total": total,
-                "net_delta": 0,
-                "reason": "同内容重传，已存在，未重复计价",
-                "charge": _charge_out(conn, existing),
-            }
 
-        before = engine.total_passenger_charge(conn, payload.passenger_id)
-        now_iso = _now().isoformat()
-        cur = conn.execute(
-            """
-            INSERT INTO boardings
-                (card_no, passenger_id, operator_id, line_id, boarded_at,
-                 full_fare, is_revoked, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
-            """,
-            (
-                payload.card_no,
-                payload.passenger_id,
-                payload.operator_id,
-                payload.line_id,
-                boarded_iso,
-                payload.full_fare,
-                now_iso,
-                now_iso,
-            ),
+def _submit_boarding_inner(conn, payload: BoardingIn) -> dict[str, Any]:
+    """上车登记的事务内实现。
+
+    供接驳车接客确认在「自己的外层事务」内复用：调用方负责持有
+    :func:`fare_service.db.transaction`，本函数抛异常时由调用方整体回滚，
+    保证刷卡被拒时接客动作与车辆载客状态都不生效。
+    """
+    boarded_iso = payload.boarded_at.isoformat()
+    existing = conn.execute(
+        "SELECT * FROM boardings WHERE card_no = ?", (payload.card_no,)
+    ).fetchone()
+
+    if existing is not None:
+        same = (
+            existing["passenger_id"] == payload.passenger_id
+            and existing["operator_id"] == payload.operator_id
+            and existing["line_id"] == payload.line_id
+            and existing["boarded_at"] == boarded_iso
+            and existing["full_fare"] == payload.full_fare
         )
-        boarding_id = int(cur.lastrowid)
-
-        after = engine.rebuild_passenger(conn, payload.passenger_id)
-        # 仅当运营员显式声明 source=late_report 时才记为补登迟报；
-        # 普通登记即便 boarded_at 在过去也按普通上车处理。
-        change_type = payload.source or "boarding"
-        if change_type == "late_report":
-            reason = (
-                f"补登迟报上车（{payload.operator_id}/{payload.line_id}，"
-                f"{boarded_iso}），重算换乘组后乘客应扣净差"
+        if not same:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "刷卡号已存在且内容不同：重复刷卡号只能作同内容重传，"
+                    "请先撤销误记或更换刷卡号"
+                ),
             )
-        else:
-            reason = (
-                f"登记上车（{payload.operator_id}/{payload.line_id}，"
-                f"{boarded_iso}），重算换乘组后乘客应扣净差"
-            )
-        _record_adjustment(
-            conn,
-            passenger_id=payload.passenger_id,
-            change_type=change_type,
-            boarding_id=boarding_id,
-            card_no=payload.card_no,
-            reason=reason,
-            before_total=before,
-            after_total=after,
-        )
-        # 普通补登/登记若改变了该乘客的报回票款，同步钱包应扣/退款并补缴欠款。
-        # 与重算在同一事务内，一起生效或一起回滚。
-        wallet.after_passenger_repriced(conn, payload.passenger_id)
-        row = conn.execute(
-            "SELECT * FROM boardings WHERE id = ?", (boarding_id,)
-        ).fetchone()
+        # 同内容重传：幂等返回，不产生新的净差。
+        total = engine.total_passenger_charge(conn, payload.passenger_id)
         return {
-            "boarding_id": boarding_id,
-            "created": True,
-            "change_type": change_type,
-            "passenger_charge_total": after,
-            "net_delta": after - before,
-            "reason": reason,
-            "charge": _charge_out(conn, row),
+            "boarding_id": existing["id"],
+            "created": False,
+            "change_type": "retransmit",
+            "passenger_charge_total": total,
+            "net_delta": 0,
+            "reason": "同内容重传，已存在，未重复计价",
+            "charge": _charge_out(conn, existing),
         }
+
+    before = engine.total_passenger_charge(conn, payload.passenger_id)
+    now_iso = _now().isoformat()
+    cur = conn.execute(
+        """
+        INSERT INTO boardings
+            (card_no, passenger_id, operator_id, line_id, boarded_at,
+             full_fare, is_revoked, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+        """,
+        (
+            payload.card_no,
+            payload.passenger_id,
+            payload.operator_id,
+            payload.line_id,
+            boarded_iso,
+            payload.full_fare,
+            now_iso,
+            now_iso,
+        ),
+    )
+    boarding_id = int(cur.lastrowid)
+
+    after = engine.rebuild_passenger(conn, payload.passenger_id)
+    # 仅当运营员显式声明 source=late_report 时才记为补登迟报；
+    # 普通登记即便 boarded_at 在过去也按普通上车处理。
+    change_type = payload.source or "boarding"
+    if change_type == "late_report":
+        reason = (
+            f"补登迟报上车（{payload.operator_id}/{payload.line_id}，"
+            f"{boarded_iso}），重算换乘组后乘客应扣净差"
+        )
+    else:
+        reason = (
+            f"登记上车（{payload.operator_id}/{payload.line_id}，"
+            f"{boarded_iso}），重算换乘组后乘客应扣净差"
+        )
+    _record_adjustment(
+        conn,
+        passenger_id=payload.passenger_id,
+        change_type=change_type,
+        boarding_id=boarding_id,
+        card_no=payload.card_no,
+        reason=reason,
+        before_total=before,
+        after_total=after,
+    )
+    # 普通补登/登记若改变了该乘客的报回票款，同步钱包应扣/退款并补缴欠款。
+    # 与重算在同一事务内，一起生效或一起回滚。
+    wallet.after_passenger_repriced(conn, payload.passenger_id)
+    row = conn.execute(
+        "SELECT * FROM boardings WHERE id = ?", (boarding_id,)
+    ).fetchone()
+    return {
+        "boarding_id": boarding_id,
+        "created": True,
+        "change_type": change_type,
+        "passenger_charge_total": after,
+        "net_delta": after - before,
+        "reason": reason,
+        "charge": _charge_out(conn, row),
+    }
 
 
 def revoke_boarding(conn, payload: RevokeIn) -> dict[str, Any]:

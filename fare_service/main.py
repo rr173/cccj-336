@@ -15,7 +15,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Query
 
-from . import db, engine, service, wallet
+from . import db, engine, service, shuttle, wallet
 from .models import (
     AdjustmentOut,
     AllowanceCancelIn,
@@ -30,6 +30,10 @@ from .models import (
     RevokeIn,
     SettlementIn,
     SettlementOut,
+    ShuttleBatchIn,
+    ShuttleCancelIn,
+    ShuttleConfirmIn,
+    ShuttleOrderIn,
     WalletOpenIn,
 )
 
@@ -172,6 +176,48 @@ def cancel_allowance(payload: AllowanceCancelIn, conn: ConnDep):
 def report_allowance(allowance_id: int, payload: AllowanceReportIn, conn: ConnDep):
     """运营方在截止前凭额度编号报回一笔有效上车；相同重试幂等（含截止后）。"""
     return wallet.report_allowance_boarding(conn, allowance_id, payload)
+
+
+# ---------------------------------------------------------------- 接驳车拼车调度
+
+@app.post("/shuttle/batches", tags=["接驳车调度"])
+def create_shuttle_batch(payload: ShuttleBatchIn, conn: ConnDep):
+    """创建调度批次：一个运营方 + 一条线路 + 一条双向走廊，至多 3 辆车、8 个站点。"""
+    return shuttle.create_batch(conn, payload)
+
+
+@app.post("/shuttle/batches/{batch_id}/orders", tags=["接驳车调度"])
+def create_shuttle_order(batch_id: int, payload: ShuttleOrderIn, conn: ConnDep):
+    """乘客发单（一位乘客一段行程）；同批次同乘客只允许一笔未结束订单，至多 10 笔。"""
+    return shuttle.create_order(conn, batch_id, payload)
+
+
+@app.post("/shuttle/batches/{batch_id}/replan", tags=["接驳车调度"])
+def replan_shuttle_batch(
+    batch_id: int,
+    conn: ConnDep,
+    payload: ShuttleReplanIn | None = None,
+):
+    """重新规划所有尚未执行的接送；已上车乘客钉车送达，不可行时 409 并保留原状态。"""
+    return shuttle.replan(conn, batch_id, payload)
+
+
+@app.get("/shuttle/batches/{batch_id}", tags=["接驳车调度"])
+def get_shuttle_batch(batch_id: int, conn: ConnDep):
+    """批次详情：走廊、车辆真实位置/在车乘客/后续动作、订单五态分组与确认事实。"""
+    return shuttle.get_batch(conn, batch_id)
+
+
+@app.post("/shuttle/vehicles/{vehicle_id}/confirm", tags=["接驳车调度"])
+def confirm_shuttle_action(vehicle_id: int, payload: ShuttleConfirmIn, conn: ConnDep):
+    """司机确认本车下一项到站动作；过期方案/跳项拒绝，相同确认重试返回同一次事实。"""
+    return shuttle.confirm_action(conn, vehicle_id, payload)
+
+
+@app.post("/shuttle/orders/{order_id}/cancel", tags=["接驳车调度"])
+def cancel_shuttle_order(order_id: int, payload: ShuttleCancelIn, conn: ConnDep):
+    """乘客取消尚未上车的订单；已上车不能取消，取消后不能再被司机接走。"""
+    return shuttle.cancel_order(conn, order_id, payload)
 
 
 @app.get("/debug/invariant", response_model=InvariantOut, tags=["运维"])

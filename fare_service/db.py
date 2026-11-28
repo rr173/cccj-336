@@ -19,6 +19,10 @@ from . import config
 # 全局写锁：保证一次请求内的「写原始数据 + 重算 + 写调整记录」原子可见。
 write_lock = threading.RLock()
 
+# sqlite3.Connection 既不能挂自定义属性也不能弱引用，用 id() 做键记录
+# 每个连接的事务嵌套深度（服务内连接长生命周期，条目量与连接数同阶）。
+_tx_depths: dict[int, int] = {}
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS boardings (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +164,97 @@ CREATE TABLE IF NOT EXISTS idempotent_requests (
     result_ref_id       INTEGER,                      -- 对应业务行 id（流水/额度等）
     created_at          TEXT NOT NULL
 );
+
+-- ============================================================ 接驳车拼车调度
+-- 每个调度批次属于一个运营方与一条线路，含一条双向走廊（站点按顺序排列，
+-- 相邻站间给定正整数行驶分钟数）。规划只描述「后续停站动作」，真实进度只
+-- 由司机确认推进；已确认事实在重排时作为不可回滚的起点。
+CREATE TABLE IF NOT EXISTS shuttle_batches (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    operator_id         TEXT NOT NULL,
+    line_id             TEXT NOT NULL,
+    stations_json       TEXT NOT NULL,                -- 站点编号列表（按走廊顺序）
+    travel_minutes_json TEXT NOT NULL,                -- 相邻站行驶分钟（正整数，长度=站点数-1）
+    created_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shuttle_vehicles (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id            INTEGER NOT NULL REFERENCES shuttle_batches(id),
+    vehicle_code        TEXT NOT NULL,                -- 批次内车辆标识
+    capacity            INTEGER NOT NULL,             -- 载客上限（正整数）
+    start_station_index INTEGER NOT NULL,             -- 起始站下标
+    available_from      TEXT NOT NULL,                -- 可出发时刻 ISO8601
+    UNIQUE(batch_id, vehicle_code)
+);
+
+CREATE TABLE IF NOT EXISTS shuttle_orders (
+    -- 一笔订单 = 一位乘客的一段行程。发单顺序由自增 id 固定。
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id            INTEGER NOT NULL REFERENCES shuttle_batches(id),
+    passenger_id        TEXT NOT NULL,
+    card_no             TEXT NOT NULL UNIQUE,         -- 唯一刷卡号（与票款 boardings 对齐）
+    origin_index        INTEGER NOT NULL,
+    destination_index   INTEGER NOT NULL,
+    pickup_start        TEXT NOT NULL,                -- 允许接客闭区间起点（含）
+    pickup_end          TEXT NOT NULL,                -- 允许接客闭区间终点（含）
+    latest_dropoff      TEXT NOT NULL,                -- 最晚送达时刻
+    full_fare           INTEGER NOT NULL,             -- 该次全价
+    status              TEXT NOT NULL,                -- pending/scheduled/onboard/delivered/cancelled
+    boarding_id         INTEGER REFERENCES boardings(id),  -- 接客确认后写入原票款系统的上车
+    scheduled_vehicle_id INTEGER,                     -- 当前方案安排的车辆（未安排为 NULL）
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shuttle_orders_batch
+    ON shuttle_orders(batch_id, id);
+
+CREATE TABLE IF NOT EXISTS shuttle_plans (
+    -- 每次（重新）规划生成一个新版本；同一批次至多一个 active 方案。
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id            INTEGER NOT NULL REFERENCES shuttle_batches(id),
+    version             INTEGER NOT NULL,
+    is_active           INTEGER NOT NULL,             -- 1 = 当前方案
+    feasible            INTEGER NOT NULL,             -- 1 = 找到可行方案
+    note                TEXT,                         -- 不可行原因/规划说明
+    created_at          TEXT NOT NULL,
+    UNIQUE(batch_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_shuttle_plans_batch
+    ON shuttle_plans(batch_id, id);
+
+CREATE TABLE IF NOT EXISTS shuttle_plan_actions (
+    -- 方案中每辆车的后续停站动作，按 seq 从 0 递增；确认按 seq 顺序推进。
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id             INTEGER NOT NULL REFERENCES shuttle_plans(id),
+    vehicle_id          INTEGER NOT NULL REFERENCES shuttle_vehicles(id),
+    seq                 INTEGER NOT NULL,
+    station_index       INTEGER NOT NULL,
+    action_time         TEXT NOT NULL,                -- 方案时刻（服务以此记到站）
+    action_type         TEXT NOT NULL,                -- pickup / dropoff
+    order_id            INTEGER NOT NULL REFERENCES shuttle_orders(id),
+    UNIQUE(plan_id, vehicle_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_plan_actions_plan_vehicle
+    ON shuttle_plan_actions(plan_id, vehicle_id, seq);
+
+CREATE TABLE IF NOT EXISTS shuttle_confirmations (
+    -- 司机确认事实：永久保留。idempotency_key 唯一保证相同确认重试返回同一次。
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id            INTEGER NOT NULL REFERENCES shuttle_batches(id),
+    vehicle_id          INTEGER NOT NULL REFERENCES shuttle_vehicles(id),
+    plan_id             INTEGER NOT NULL REFERENCES shuttle_plans(id),
+    action_id           INTEGER NOT NULL REFERENCES shuttle_plan_actions(id),
+    order_id            INTEGER NOT NULL REFERENCES shuttle_orders(id),
+    action_type         TEXT NOT NULL,                -- pickup / dropoff
+    station_index       INTEGER NOT NULL,
+    planned_time        TEXT NOT NULL,                -- 方案时刻（服务以此记到站/乘车时刻）
+    confirmed_at        TEXT NOT NULL,                -- 司机确认的真实墙钟时刻
+    idempotency_key     TEXT NOT NULL UNIQUE,
+    created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_confirmations_vehicle
+    ON shuttle_confirmations(vehicle_id, id);
 """
 
 
@@ -184,11 +279,26 @@ def init_db(conn: sqlite3.Connection) -> None:
 
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """在全局写锁保护下执行一个写事务。"""
+    """在全局写锁保护下执行一个写事务。
+
+    事务可重入嵌套（配合可重入的 :data:`write_lock`）：只有最外层退出时
+    才真正 commit / rollback，内层仅传递异常，避免「内层视图查询提前提交
+    外层尚未完成的改动」。
+    """
+    key = id(conn)
+    depth = _tx_depths.get(key, 0)
     with write_lock:
+        _tx_depths[key] = depth + 1
         try:
             yield conn
-            conn.commit()
+            if depth == 0:
+                conn.commit()
         except Exception:
-            conn.rollback()
+            if depth == 0:
+                conn.rollback()
             raise
+        finally:
+            if depth == 0:
+                _tx_depths.pop(key, None)
+            else:
+                _tx_depths[key] = depth
