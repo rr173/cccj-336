@@ -15,17 +15,22 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Query
 
-from . import db, engine, service
+from . import db, engine, service, wallet
 from .models import (
     AdjustmentOut,
+    AllowanceCancelIn,
+    AllowanceGrantIn,
+    AllowanceReportIn,
     BoardingIn,
     BoardingResult,
     ChargeOut,
     InvariantOut,
     OperatorSummary,
+    RechargeIn,
     RevokeIn,
     SettlementIn,
     SettlementOut,
+    WalletOpenIn,
 )
 
 
@@ -107,14 +112,85 @@ def list_settlements(operator_id: str, conn: ConnDep):
     return service.list_settlements(conn, operator_id)
 
 
+# ---------------------------------------------------------------- 家庭钱包
+
+@app.post("/wallets", tags=["家庭钱包"])
+def open_wallet(payload: WalletOpenIn, conn: ConnDep):
+    """开立家庭钱包；成员开户时确定，每人最多归属一个钱包。"""
+    return wallet.open_wallet(conn, payload)
+
+
+@app.post("/wallets/recharge", tags=["家庭钱包"])
+def recharge_wallet(payload: RechargeIn, conn: ConnDep):
+    """充值（内部记账，不接支付）；同请求号同内容重试幂等，随后按顺序补缴欠款。"""
+    return wallet.recharge(conn, payload)
+
+
+@app.get("/wallets/{wallet_id}", tags=["家庭钱包"])
+def get_wallet(wallet_id: str, conn: ConnDep):
+    """可用余额、仍预留合计、累计净实付、未付票款欠款与成员。"""
+    return wallet.get_wallet_view(conn, wallet_id)
+
+
+@app.get("/wallets/{wallet_id}/allowances", tags=["家庭钱包"])
+def list_wallet_allowances(
+    wallet_id: str,
+    conn: ConnDep,
+    status: Annotated[str | None, Query(
+        description="可选：reserved / used / cancelled / expired"
+    )] = None,
+):
+    """额度列表（含仍预留的额度与每笔报回的应扣/已付/欠款）。"""
+    return wallet.list_allowances(conn, wallet_id, status)
+
+
+@app.get("/wallets/{wallet_id}/reports", tags=["家庭钱包"])
+def list_wallet_reports(wallet_id: str, conn: ConnDep):
+    """每笔报回票款的应扣、已付与欠款，按报回成功先后排序。"""
+    return wallet.list_reports(conn, wallet_id)
+
+
+@app.get("/wallets/{wallet_id}/ledger", tags=["家庭钱包"])
+def list_wallet_ledger(wallet_id: str, conn: ConnDep):
+    """钱包资金流水（充值、冻结、释放、抵扣、退款、补缴）。"""
+    return wallet.list_ledger(conn, wallet_id)
+
+
+@app.post("/wallets/allowances", tags=["家庭钱包"])
+def grant_allowance(payload: AllowanceGrantIn, conn: ConnDep):
+    """家长为成员预留乘车额度；只能用钱包可用余额，同请求号重试幂等。"""
+    return wallet.grant_allowance(conn, payload)
+
+
+@app.post("/wallets/allowances/cancel", tags=["家庭钱包"])
+def cancel_allowance(payload: AllowanceCancelIn, conn: ConnDep):
+    """取消未使用额度并释放预留；释放金额按顺序补缴欠款。"""
+    return wallet.cancel_allowance(conn, payload)
+
+
+@app.post("/wallets/allowances/{allowance_id}/reports", tags=["家庭钱包"])
+def report_allowance(allowance_id: int, payload: AllowanceReportIn, conn: ConnDep):
+    """运营方在截止前凭额度编号报回一笔有效上车；相同重试幂等（含截止后）。"""
+    return wallet.report_allowance_boarding(conn, allowance_id, payload)
+
+
 @app.get("/debug/invariant", response_model=InvariantOut, tags=["运维"])
 def invariant(conn: ConnDep):
-    """守恒自检：乘客扣款合计必须等于按运营方应收合计。"""
+    """守恒自检：乘客扣款合计必须等于按运营方应收合计，并校验钱包资金守恒。"""
     ok, info = engine.global_conservation(conn)
+    wallet_ok, wallet_details = wallet.wallet_conservation(conn)
+    problems = [p for d in wallet_details for p in d["problems"]]
+    overall_ok = ok and wallet_ok
+    if overall_ok:
+        detail = "守恒成立"
+    else:
+        detail = "扣款与运营方应收不一致" if not ok else ""
+        if problems:
+            detail = (detail + "；" if detail else "") + "钱包守恒异常：" + "；".join(problems)
     return {
-        "ok": ok,
+        "ok": overall_ok,
         "charge_total": info["charge_total"],
         "operator_sum": info["operator_sum"],
         "by_operator": info["by_operator"],
-        "detail": "守恒成立" if ok else "扣款与运营方应收不一致",
+        "detail": detail,
     }
